@@ -1,0 +1,3 @@
+- insert:
+    - id: memory-plugin
+      name: dsh-memory-plugin
