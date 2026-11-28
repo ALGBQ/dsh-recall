@@ -19,12 +19,12 @@
 
 ```bash
 # GitHub
-dsh plugin --profile desktop add github:<user>/dsh-memory-plugin
-
-# AtomGit
-dsh plugin --profile desktop add atomgit:<user>/dsh-memory-plugin
+dsh plugin --profile desktop add github:ALGBQ/dsh-recall
 # 或
-dsh plugin --profile desktop add https://atomgit.com/<user>/dsh-memory-plugin.git
+dsh plugin --profile desktop add https://github.com/ALGBQ/dsh-recall.git
+
+# AtomGit 同理
+dsh plugin --profile desktop add atomgit:<user>/dsh-memory-plugin
 ```
 
 GUI 安装：`设置 → 插件 → 添加插件 → 粘贴仓库地址`。
