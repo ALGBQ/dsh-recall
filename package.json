@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory-plugin",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "文件式记忆插件：README 索引 + 分类明细 + 冷启动恢复 + L1/L2 检索",
   "type": "module",
   "main": "lib/index.js",

@@ -220,6 +220,10 @@ import { dirname, join } from 'node:path'
 
 export const name = 'dsh-memory-plugin'
 
+// cordis 宿主（dsh）要求：访问受保护服务（如 ctx.systemPrompt）前必须声明 inject，
+// 否则插件激活失败："cannot get property "systemPrompt" without inject"
+export const inject = ['systemPrompt']
+
 
 
 const \_\_dirname = dirname(fileURLToPath(import.meta.url))
@@ -240,18 +244,17 @@ export async function apply(ctx) {
 
 
 
-&#x20; if (typeof ctx.systemPrompt === 'function') {
-
-&#x20;   ctx.systemPrompt(protocol)
-
-&#x20; } else if (typeof ctx.prompt === 'function') {
-
-&#x20;   ctx.prompt(protocol)
-
-&#x20; } else {
-
-&#x20;   ctx.logger?.warn?.('\[dsh-memory-plugin] 未找到 systemPrompt 注入接口，请检查 dsh 版本')
-
+&#x20; try {
+&#x20;   if (typeof ctx.systemPrompt === 'function') {
+&#x20;     ctx.systemPrompt(protocol)
+&#x20;   } else if (typeof ctx.prompt === 'function') {
+&#x20;     ctx.prompt(protocol)
+&#x20;   } else {
+&#x20;     ctx.logger?.warn?.('\[dsh-memory-plugin] 未找到 systemPrompt 注入接口，请检查 dsh 版本')
+&#x20;   }
+&#x20; } catch (err) {
+&#x20;   // 兜底：若宿主把 prompt 也做成受保护服务，访问会抛错；降级告警，不阻塞加载
+&#x20;   ctx.logger?.warn?.(\`[dsh-memory-plugin] 协议注入失败：${err?.message ?? err}\`)
 &#x20; }
 
 
@@ -260,11 +263,17 @@ export async function apply(ctx) {
 
 }
 
+
+
+// 兼容以 apply 函数为插件主体的加载方式
+
+apply.inject = ['systemPrompt']
+
 ```
 
 
 
-> 说明：不同 dsh 版本的注入接口名可能略有差异（`ctx.systemPrompt` / `ctx.prompt`），入口做了兼容；若宿主 API 变更，只需改此文件。协议内容与代码分离，便于单独维护。
+> 说明：不同 dsh 版本的注入接口名可能略有差异（`ctx.systemPrompt` / `ctx.prompt`），入口做了兼容；若宿主 API 变更，只需改此文件。协议内容与代码分离，便于单独维护。**inject 声明是必需的**：dsh 基于 cordis，访问 `ctx.systemPrompt` 前必须声明 `export const inject = ['systemPrompt']`，否则插件激活报 `cannot get property "systemPrompt" without inject`（v0.1.1 修复）。
 
 
 
