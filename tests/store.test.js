@@ -192,6 +192,20 @@ test('rebuild：手写明细（无 meta）按 incomplete 收录并补序号', ()
   rmSync(root, { recursive: true, force: true })
 })
 
+test('归档后再写入：指针区间不丢（回归 undefined）', () => {
+  const root = tmpRoot()
+  for (let i = 1; i <= 100; i += 1) {
+    store.writeEntry(root, validInput({ slug: `round-${i}`, summary: `第${i}轮：${'记'.repeat(90)}` }), {})
+  }
+  // 触发过归档后，再写一条 → loadStruct 解析旧指针 → 序列化不得出现 undefined
+  store.writeEntry(root, validInput({ slug: 'after-archive', summary: '归档后新条目' }), {})
+  const index = readFileSync(join(root, 'memory', 'README.md'), 'utf8')
+  assert.ok(!index.includes('undefined'), '指针区间往返丢失，序列化出现 undefined')
+  assert.ok(index.includes('### ['), '归档后指针丢失')
+  assert.ok(index.includes('## [0101]'), '归档后新条目序号应接续')
+  rmSync(root, { recursive: true, force: true })
+})
+
 test('rebuild：归档条目不回活跃区，指针从归档文件反推', () => {
   const root = tmpRoot()
   for (let i = 1; i <= 100; i += 1) {
