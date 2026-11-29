@@ -1,943 +1,265 @@
-\# dsh 记忆插件 · 开发文档
+# dsh 记忆插件 · 开发文档
 
+**版本**：v2.0
+**类型**：dsh 插件（工具 + 事件型，纯文件持久化）
+**宿主**：DeepSeek 桌面端（dsh）≥ 0.2.0
+**运行方式**：注入协议 + 注册 `memory_write`/`memory_rebuild` 工具 + `session/event` 轮次落盘
+**持久化**：本地文件（`memory/README.md` 索引 + `memory/<分类>/` 明细库）
 
+---
 
-\*\*版本\*\*：v1.0
-
-\*\*类型\*\*：dsh 插件（提示词注入型，纯文件持久化）
-
-\*\*宿主\*\*：DeepSeek 桌面端（dsh）≥ 0.2.0
-
-\*\*运行方式\*\*：插件加载时注入记忆协议 → AI 按协议读写工作区文件
-
-\*\*持久化\*\*：本地文件（README 索引 + memory 明细库）
-
-
-
-\---
-
-
-
-\## 1. 项目目标
-
-
+## 1. 项目目标
 
 为 dsh 提供跨会话、可清空上下文而不失忆的本地记忆能力：
 
+- 每轮对话 AI 只产出 ≤100 字摘要调用 `memory_write`，其余全部由代码完成
+- 对话原文由插件从会话事件流捕获（v1 需模型重述全文，v2 零复述成本）
+- 上下文可随时清空，靠「读索引 + 按需读明细」冷启动恢复
+- 归档记录默认不检索，仅用户要求修 BUG / 追溯历史时才查
 
+v0.1 是纯提示词注入型（AI 手写文件）；v0.2 把写入、序号、计数、归档全部代码化，
+漏记率与原子性不再依赖模型自觉（消除 v1 的 R1/R3/R5 高风险项）。
 
-\- 每轮对话自动写一条 ≤100 字摘要到 `README.md`，附指向明细文档的相对地址
+---
 
-\- 明细文档按「时间 / 对话原文 / 代码变更 / 决策记录 / 待办」五区块记录
+## 2. 目录结构
 
-\- 记忆文件放在哪个分类目录由 AI 当场判断，无需人工预设
-
-\- 上下文可随时清空，靠「读 README + 按需读明细」冷启动恢复
-
-\- 归档记录默认不检索，仅用户要求修 BUG / 追溯历史时才查
-
-
-
-\---
-
-
-
-\## 2. 目录结构
-
-
-
-\### 2.1 插件包（仓库）
-
-
+### 2.1 插件包（仓库）
 
 ```
-
-dsh-memory-plugin/
-
-├── package.json          # 插件元数据 + dsh.bundle 声明
-
-├── cordis.patch.yml      # Bundle Patch 声明
-
+dsh-recall/
+├── package.json            # 插件元数据 + dsh.bundle 声明
+├── cordis.patch.yml        # Bundle Patch 声明
 ├── lib/
-
-│   └── index.js          # 主入口：导出 name + apply，注入协议
-
+│   ├── index.js            # 主入口：协议注入 + 工具注册 + 事件钩子 + 写入队列
+│   └── store.js            # 确定性记忆引擎：脚手架/原子写入/索引/归档/重建（无宿主依赖）
 ├── protocol/
-
-│   └── memory-protocol.md # 记忆协议全文（被 index.js 读取注入）
-
-├── templates/
-
-│   ├── README.md         # 工作区索引模板
-
-│   └── \_TEMPLATE.md      # 明细五区块模板
-
-├── README.md             # 面向用户的安装/使用说明
-
+│   └── memory-protocol.md  # 记忆协议 v2（注入系统提示词，仅保留模型职责）
+├── templates/              # 人类可读参考模板（运行时由 store.js 内置常量落盘）
+│   ├── README.md
+│   └── _TEMPLATE.md
+├── tests/
+│   └── store.test.js       # node --test，13 项
+├── README.md               # 面向用户
 └── LICENSE
-
 ```
 
-
-
-\### 2.2 用户工作区（插件运行时生成）
-
-
+### 2.2 用户工作区（插件运行时生成）
 
 ```
-
-<工作区根>/
-
-├── AGENTS.md            # 可选：若插件走文件注入模式，则写入此文件
-
-├── README.md            # 主索引（分层，≤40KB）
-
-└── memory/              # 记忆根（硬边界）
-
-&#x20;   ├── \_TEMPLATE.md
-
-&#x20;   ├── <分类>/           # AI 自定，≤3 层，名称 ≤16 字符，无空格
-
-&#x20;   │   └── YYYY-MM-DD\_HHmm\_<slug>.md
-
-&#x20;   └── archive/
-
-&#x20;       └── README-YYYYQn.md
-
+<工作区根>/                  # 取 session.header.cwd，兜底 process.cwd()
+└── memory/                  # 记忆根（硬边界，红线5）
+    ├── README.md            # 记忆索引（≤40KB 字节，代码维护，禁手改）
+    ├── _TEMPLATE.md
+    ├── <分类>/               # AI 自定，≤3 层，≤16 字符/段，无空格
+    │   └── YYYY-MM-DD_HHmm_<slug>.md
+    └── archive/
+        └── README-YYYYQn.md
 ```
 
+> v0.2 变更：索引从工作区根 `README.md` 移入 `memory/README.md`。
+> 原因：① v1 索引在根目录与红线5「路径不出 memory/」自相矛盾；② dsh 会读项目
+> README 作项目概览，混入记忆条目会污染上下文。
 
+---
 
-\---
+## 3. 插件文件说明
 
+### 3.1 `package.json`
 
+`dsh.bundle.patch` 指向 `cordis.patch.yml`（dsh 识别插件的核心凭据）；
+`engines.dsh` 声明兼容版本；`scripts.test` 为引擎测试。
 
-\## 3. 插件文件说明
-
-
-
-\### 3.1 `package.json`
-
-
-
-```json
-
-{
-
-&#x20; "name": "dsh-memory-plugin",
-
-&#x20; "version": "0.1.0",
-
-&#x20; "description": "文件式记忆插件：README 索引 + 分类明细 + 冷启动恢复 + L1/L2 检索",
-
-&#x20; "type": "module",
-
-&#x20; "main": "lib/index.js",
-
-&#x20; "license": "MIT",
-
-&#x20; "files": \["lib/index.js", "protocol/", "templates/", "cordis.patch.yml", "README.md"],
-
-&#x20; "dsh": {
-
-&#x20;   "name": "dsh 记忆插件",
-
-&#x20;   "category": "memory",
-
-&#x20;   "bundle": {
-
-&#x20;     "patch": "./cordis.patch.yml"
-
-&#x20;   }
-
-&#x20; },
-
-&#x20; "engines": {
-
-&#x20;   "dsh": ">=0.2.0 <0.3.0"
-
-&#x20; }
-
-}
-
-```
-
-
-
-\- `dsh.bundle.patch` 是 dsh 识别插件的核心凭据
-
-\- `engines.dsh` 声明兼容版本，安装时校验
-
-
-
-\### 3.2 `cordis.patch.yml`
-
-
+### 3.2 `cordis.patch.yml`
 
 ```yaml
-
-\- insert:
-
-&#x20;   - id: memory-plugin
-
-&#x20;     name: dsh-memory-plugin
-
+- insert:
+    - id: memory-plugin
+      name: dsh-memory-plugin
 ```
 
+### 3.3 `lib/index.js`（入口）
 
+职责：读协议 → 注入 systemPrompt → 注册工具 → 挂事件钩子 → 管理写入队列。
 
-\### 3.3 `lib/index.js`
+- `export const inject = ['systemPrompt']`：**必须**，否则激活报
+  `cannot get property "systemPrompt" without inject`（cordis 受保护服务机制）
+- `ctx.inject(['systemPrompt'], scope => …)`：`sp.section({name, order: getSectionOrder('HARNESS_IDENTITY')-1000, text, interpolate:false})`
+- `ctx.inject(['tools'], scope => …)`：单独注入，tools 缺失只告警不拖垮协议注入
+- `ctx.on('session/event', …)`：`event.type === 'turn/end'` → drain 写入队列
+- `ctx.on('session/disposed', …)`：会话销毁前冲刷队列
+- `ctx.on('agent/pre-step', …, {prepend:true})`：每会话第 1 步注入冷启动提醒
+  （`memory/README.md` 不存在则跳过，零开销）
+- 写入队列：工具调用只校验+排队（<1ms），`turn/end` 落盘（红线4）；
+  8s 兜底定时器应对 turn/end 事件缺失；promise 链串行化防并发交叉
 
+### 3.4 `lib/store.js`（引擎，无宿主依赖，可独立测试）
 
+| 函数 | 职责 |
+|------|------|
+| `ensureWorkspace` | 脚手架：memory/、archive/、模板、索引骨架（幂等） |
+| `normalizeArgs` | 校验+规整：分类（红线5）、slug、摘要 ≤100 字、标签 ≤5 |
+| `writeEntry` | 原子写入：明细→回读校验五标题→索引追加→计数→40KB 归档，失败回滚 |
+| `renderTranscript` | 从 session 事件流提取 [User]/[Assistant]/[Tool call] 原文 |
+| `enforceArchive` | 字节数 >40KB → 最旧一半入 `archive/README-YYYYQn.md` + 指针块 |
+| `rebuild` | 扫描明细 meta 注释重建索引；归档指针从归档文件反推 |
+| `parseIndex`/`serializeIndex` | 索引解析/序列化，`---` 分隔线视为结构噪音，外来行原样保留（R6） |
 
-```javascript
+明细文件头部带机器元数据（`memory_rebuild` 重建索引的依据）：
 
-// lib/index.js
-
-// dsh 记忆插件主入口
-
-// 红线（不可违背）：
-
-// 1 纯本地，不上云
-
-// 2 README 分层 ≤40KB，超限归档并原位留指针
-
-// 3 原子写入：明细→校验→索引→计数，失败回滚
-
-// 4 写入不阻塞，<500ms，轮次结束后执行
-
-// 5 路径不出 memory/，禁 ../，分类名无空格
-
-
-
-import { readFile } from 'node:fs/promises'
-
-import { fileURLToPath } from 'node:url'
-
-import { dirname, join } from 'node:path'
-
-
-
-export const name = 'dsh-memory-plugin'
-
-// cordis 宿主（dsh）要求：访问受保护服务（如 ctx.systemPrompt）前必须声明 inject，
-// 否则插件激活失败："cannot get property "systemPrompt" without inject"
-export const inject = ['systemPrompt']
-
-
-
-const \_\_dirname = dirname(fileURLToPath(import.meta.url))
-
-
-
-export async function apply(ctx) {
-
-&#x20; ctx.logger?.info?.('\[dsh-memory-plugin] loading')
-
-
-
-&#x20; // 读取协议全文，注入系统提示词
-
-&#x20; const protocolPath = join(\_\_dirname, '..', 'protocol', 'memory-protocol.md')
-
-&#x20; const protocol = await readFile(protocolPath, 'utf8')
-
-
-
-&#x20; try {
-&#x20;   if (typeof ctx.systemPrompt === 'function') {
-&#x20;     ctx.systemPrompt(protocol)
-&#x20;   } else if (typeof ctx.prompt === 'function') {
-&#x20;     ctx.prompt(protocol)
-&#x20;   } else {
-&#x20;     ctx.logger?.warn?.('\[dsh-memory-plugin] 未找到 systemPrompt 注入接口，请检查 dsh 版本')
-&#x20;   }
-&#x20; } catch (err) {
-&#x20;   // 兜底：若宿主把 prompt 也做成受保护服务，访问会抛错；降级告警，不阻塞加载
-&#x20;   ctx.logger?.warn?.(\`[dsh-memory-plugin] 协议注入失败：${err?.message ?? err}\`)
-&#x20; }
-
-
-
-&#x20; ctx.logger?.info?.('\[dsh-memory-plugin] loaded')
-
-}
-
-
-
-// 兼容以 apply 函数为插件主体的加载方式
-
-apply.inject = ['systemPrompt']
-
+```html
+<!-- dsh-memory:{"v":2,"seq":7,"cat":"设计","slug":"x","summary":"…","tags":[],"status":"indexed","time":"YYYY-MM-DD HH:mm","sid":"会话id","turn":3} -->
 ```
 
+### 3.5 `protocol/memory-protocol.md`
 
+v2 协议只保留模型职责：冷启动、写入判定、L1/L2 检索、维护流程。
+原子写入/序号/计数/归档规则已移入代码，协议体积约为 v1 的 1/3。
 
-> 说明：不同 dsh 版本的注入接口名可能略有差异（`ctx.systemPrompt` / `ctx.prompt`），入口做了兼容；若宿主 API 变更，只需改此文件。协议内容与代码分离，便于单独维护。**inject 声明是必需的**：dsh 基于 cordis，访问 `ctx.systemPrompt` 前必须声明 `export const inject = ['systemPrompt']`，否则插件激活报 `cannot get property "systemPrompt" without inject`（v0.1.1 修复）。
+---
 
+## 4. 记忆协议 v2 全文
 
+见 [`../protocol/memory-protocol.md`](../protocol/memory-protocol.md)（单一事实源，不再在文档内复制）。
 
-\### 3.4 `protocol/memory-protocol.md`
+---
 
+## 5. dsh / cordis 宿主 API 契约（实测，v0.2 确认）
 
+以下接口均从同 profile 的 `@zilliz/memsearch-dsh` 0.1.10 与 `dsh-ops` 0.5.5 实测代码确认：
 
-即第 4 节的协议全文，运行时被读取注入。单独成文件便于版本管理与非开发者修改。
+| API | 形状 | 用途 |
+|-----|------|------|
+| `export const inject` | `string[]`（服务名） | 声明依赖的受保护服务 |
+| `ctx.inject(names, cb)` | cb 收到已解锁 scope | systemPrompt / tools 访问 |
+| `ctx.systemPrompt.section` | `{name, order, text, interpolate}` | 协议注入，order 用 `getSectionOrder('HARNESS_IDENTITY')-1000` |
+| `ctx.tools.register` | `{name, description, parameters(JSONSchema), execute(args, exec)}` | 工具注册；返回值 JSON 序列化给模型 |
+| `exec.agent.session` | `{id, header:{cwd}, snapshotEvents()}` | 工具执行上下文 → 会话与工作区 |
+| `ctx.on('session/event')` | `(session, event)`，`event.type` ∈ `turn/start` \| `turn/end` \| `user/message` \| `assistant/message` \| `tool/call` | 轮次事件流；`turn/end` 的 `event.data.turn` 为轮号 |
+| `ctx.on('agent/pre-step')` | `async ({agent, step, signal}, next)`，返回 `{kind, messages}` 可追加消息，选项 `{prepend:true}` | 步前注入 |
+| `ctx.on('session/disposed')` | `(session)` | 会话销毁 |
+| session 事件提取原文 | `user/message`: `data.source.kind==='user'` + `data.content[].text`；`assistant/message`: `data.message.content[].text`；`tool/call`: `data.name` | 对话原文捕获（参照 memsearch `renderTurn`） |
 
+未知事件名注册无害（永不触发）；`session.snapshotEvents()` 失败回退 `session.events`。
 
+---
 
-\### 3.5 `templates/`
-
-
-
-存放 `README.md` 与 `\_TEMPLATE.md` 的初始模板（内容见第 5、6 节），供插件首次加载时复制到工作区（可选行为，也可由协议引导 AI 自行创建）。
-
-
-
-\---
-
-
-
-\## 4. 记忆协议全文
-
-
-
-````markdown
-
-\# 记忆协议 v1
-
-
-
-<!-- 红线（不可违背）
-
-1 纯本地，不上云
-
-2 README 分层 ≤40KB，超限归档并原位留指针
-
-3 原子写入：明细→校验→索引→计数，失败回滚
-
-4 写入不阻塞，<500ms，轮次结束后执行
-
-5 路径不出 memory/，禁 ../，分类名无空格
-
-\-->
-
-
-
-\## 0 总则
-
-不依赖上下文延续。上下文可清空。禁止臆造历史，需要历史就回读文件。
-
-
-
-\## 1 冷启动（会话开始 / 上下文为空 / 用户提及历史）
-
-1\. 读 README.md（≤40KB）
-
-2\. ls memory/ 获取分类树（只看目录）
-
-3\. 分支：
-
-&#x20;  - 提及历史（继续/上次/之前/修BUG/追溯）→ 按 §5 检索开明细
-
-&#x20;  - 新话题 → 仅凭概览，不开明细
-
-&#x20;  - 直接提问 → 正常答，需要历史再检索
-
-4\. 冷启动只读不写
-
-5\. 恢复指引计数与实际不符时，以实际条目数为准静默修正
-
-
-
-\## 2 写入判定
-
-默认每轮结束写一条。仅当无实质内容（纯问候/单字确认/重复上轮）可跳过，不告警。用户说"记住/记录/存档"时强制写。
-
-
-
-\## 3 分类自主（三步自检）
-
-1\. ls memory/，主题与已有分类吻合 → 复用，不新建
-
-2\. 无吻合 → 自命名：简短名词短语，≤16 字符，≤3 层，无空格无特殊字符
-
-3\. 无法归类 → 兜底分类（如 杂项）或 memory/ 根
-
-4\. 分类名必须与 README「分类」字段及地址目录一致
-
-
-
-\## 4 原子写入（顺序不可颠倒）
-
-1\. 创建 memory/<分类>/YYYY-MM-DD\_HHmm\_<slug>.md（五区块），回读校验五标题齐全
-
-&#x20;  同分钟冲突：slug 加 -2/-3
-
-2\. 校验通过 → README 活跃区追加条目
-
-&#x20;  序号=现有最大+1（4 位零填充）；摘要≤100 字符（按字符计），超长压缩重写禁截断
-
-3\. 更新恢复指引三个数字
-
-4\. 任一步失败 → 删除本次新建明细；撤回已写索引；标 broken 并告警；不阻塞对话
-
-5\. README 是否超 40KB：优先取字节数；不可用则按 ≈800 行估算并在日志注明
-
-
-
-\## 5 检索分级
-
-\### L1（默认，只查活跃区）
-
-读活跃区（近 30 完整 + 早期单行）→ 按 分类/slug/摘要/标签 匹配
-
-\- 命中 1\~3 → 按地址开明细
-
-\- 命中 0 → 如实说"无相关记录"，不臆造
-
-\- 命中 >3 → 列候选（序号+分类+摘要）让用户选
-
-
-
-\### L2（仅下列条件，AI 不得主动）
-
-条件：用户明确要求修 BUG/追溯/"查很久以前"/"查归档"/点名归档地址；或 L1 无解且用户要求往前找
-
-规则：开 memory/archive/README-\*.md → 按需读 1\~2 条 → 用完即弃，不带入后续上下文；无关如实告知
-
-
-
-\## 6 归档（README ≥40KB）
-
-1\. 最旧 50% 活跃条目复制到 memory/archive/README-YYYYQn.md，校验条目数与地址存在
-
-2\. 从活跃区移除
-
-3\. 原位置写指针块（时间范围+归档地址+条目数+archived）
-
-4\. 更新恢复指引计数
-
-失败 → 保留原状重试；指针在但归档丢失 → 标 broken，按明细反查重建
-
-只移动索引，不移动 memory/<分类>/ 下明细文件
-
-
-
-\## 7 状态机
-
-draft / indexed / archived / broken / incomplete
-
-\- draft→indexed：四步成功
-
-\- indexed→archived：归档成功并留指针
-
-\- indexed→incomplete：五区块缺项，下轮补写
-
-\- incomplete→indexed：补写完成
-
-\- broken→indexed：孤儿修复
-
-\- broken→删除：用户确认
-
-\- indexed→indexed（重组）：复制校验→改地址→删旧，失败保留原状
-
-\- 指针丢失：按序号扫明细反查重建
-
-
-
-\## 8 清空
-
-C1（默认）：只清上下文，文件保留，靠 §1 恢复
-
-C2（需二次确认）：列清单→确认→可先归档再删→重建空 README
-
-
-
-\## 9 明细模板
-
-memory/\_TEMPLATE.md，五标题原文：## 1. 时间 / ## 2. 对话原文 / ## 3. 代码变更 / ## 4. 决策记录 / ## 5. 待办
-
-````
-
-
-
-\---
-
-
-
-\## 5. README 索引模板
-
-
-
-```markdown
-
-\# 记忆索引
-
-
-
-> \*\*恢复指引\*\*：最近 \[0000]｜活跃 0 条 · 已归档 0 条｜分类：—｜常用标签：—
-
-
-
-\---
-
-
-
-\## 归档区（只留指针，AI 默认不读）
-
-
-
-\*（暂无归档）\*
-
-
-
-\---
-
-
-
-\## 活跃区 · 近期（近 30 条，完整七字段）
-
-
-
-\*（暂无）\*
-
-
-
-\---
-
-
-
-\## 活跃区 · 早期（近 30 条之外，单行压缩）
-
-
-
-\*（暂无）\*
-
-```
-
-
-
-条目七字段（近期完整格式）：
-
-
-
-```markdown
-
-\## \[0001] 2026-11-28 14:30 — <slug>
-
-\- \*\*分类\*\*：设计
-
-\- \*\*摘要\*\*：≤100 字摘要
-
-\- \*\*地址\*\*：\[memory/设计/2026-11-28\_1430\_<slug>.md](memory/设计/2026-11-28\_1430\_<slug>.md)
-
-\- \*\*标签\*\*：#标签1 #标签2
-
-\- \*\*状态\*\*：indexed
-
-```
-
-
-
-早期单行压缩格式（≈40 token/条）：
-
-
-
-```markdown
-
-\- \[0012] 2026-10-01 16:40 · 前端 · 一句话摘要 · \[明细](memory/前端/2026-10-01\_1640\_xxx.md) · indexed
-
-```
-
-
-
-归档指针块格式：
-
-
-
-```markdown
-
-\### \[0001\~0285] 2026-01-01 \~ 2026-09-30
-
-\- \*\*地址\*\*：\[memory/archive/README-2026Q4.md](memory/archive/README-2026Q4.md)
-
-\- \*\*条目数\*\*：285 ｜ \*\*状态\*\*：archived
-
-```
-
-
-
-\---
-
-
-
-\## 6. 明细文档模板
-
-
-
-```markdown
-
-\# 对话记录 · YYYY-MM-DD HH:mm — <slug>
-
-
-
-\## 1. 时间
-
-\- 开始：YYYY-MM-DD HH:mm
-
-\- 结束：YYYY-MM-DD HH:mm
-
-
-
-\## 2. 对话原文
-
-> 完整保留用户消息与 AI 回复，不删减
-
-
-
-\## 3. 代码变更
-
-\- `<文件路径>`：变更摘要（无变更写"无"）
-
-
-
-\## 4. 决策记录
-
-| 决策 | 备选 | 理由 |
-
-|------|------|------|
-
-
-
-\## 5. 待办
-
-\- \[ ] ...
-
-```
-
-
-
-五区块标题必须原文出现，缺任一区块标记 `incomplete`，下轮补写。
-
-
-
-\---
-
-
-
-\## 7. 数据契约与校验规则
-
-
+## 6. 数据契约与校验规则
 
 | 字段 | 规则 | 违规处理 |
-
 |------|------|----------|
-
-| 序号 | 4 位零填充，全局递增不可复用 | 冲突顺延 |
-
-| 时间戳 | `YYYY-MM-DD HH:mm`，本地时区 | 格式错误拒绝写入并告警 |
-
-| slug | `\[a-z0-9-]`，≤30 字符，与文件名一致 | 冲突加 `-2/-3` |
-
-| 分类 | AI 自定，≤16 字符，≤3 层，无空格 | 非法则拒绝并重命名 |
-
-| 摘要 | ≤100 字符（按字符计） | 超长压缩重写，禁截断 |
-
-| 地址 | 相对工作区根，以 `memory/` 开头，文件须存在 | 明细写成功后才写索引 |
-
-| 标签 | `#词`，≤5 个 | 超限丢弃多余 |
-
-| 状态 | `indexed/archived/broken/incomplete` | 非法值视为 broken |
-
-
-
-\---
-
-
-
-\## 8. 状态机
-
-
-
-| 状态 | 含义 | 允许操作 |
-
-|------|------|----------|
-
-| draft | 对话进行中，未写记忆 | 继续对话 / 触发写入 |
-
-| indexed | 索引与明细一致且完整 | 检索、查看、归档、重组 |
-
-| archived | 已归档，索引在 archive | 只读（L2） |
-
-| broken | 索引/明细不一致 | 修复重建、删除 |
-
-| incomplete | 明细五区块缺项 | 补写、降级 broken |
-
-
-
-合法转移：
-
-
-
-\- `draft → indexed`：四步原子写入成功
-
-\- `indexed → archived`：归档四步成功并留指针
-
-\- `indexed → incomplete`：五区块校验缺项
-
-\- `incomplete → indexed`：补写完成
-
-\- `broken → indexed`：孤儿修复成功
-
-\- `broken → \[删除]`：用户确认废弃
-
-\- `indexed → indexed`（重组）：分类调整，原子移动
-
-\- 归档指针丢失：按序号扫描明细反查重建
-
-
-
-\---
-
-
-
-\## 9. 检索规则
-
-
-
-```
-
-L1（默认）：
-
-&#x20; Step 1  读 README 活跃区
-
-&#x20; Step 2  按 分类/slug/摘要/标签 匹配
-
-&#x20; Step 3  命中 1\~3 → 按地址开明细
-
-&#x20; Step 4  命中 0 → 如实告知无记录，不臆造
-
-&#x20; Step 5  命中 >3 → 列候选让用户选
-
-
-
-L2（仅用户要求修 BUG / 追溯 / 点名归档时）：
-
-&#x20; Step 1  打开 memory/archive/README-\*.md
-
-&#x20; Step 2  匹配后按需读 1\~2 条明细
-
-&#x20; Step 3  用完即弃，不把归档内容带入后续上下文
-
-&#x20; 红线：AI 不得在普通对话中主动读取归档
-
-```
-
-
-
-\---
-
-
-
-\## 10. 边界与异常场景
-
-
-
-| 编号 | 场景 | 预期行为 |
-
-|------|------|----------|
-
-| E1 | 摘要超 100 字 | 压缩重写，不截断 |
-
-| E2 | 同分钟两次写入 | slug 加 `-2` |
-
-| E3 | 明细被手动删除 | 检索 404 → 标 broken → 提示重建 |
-
-| E4 | README 序号断档 | 取 max+1，不报错 |
-
-| E5 | 磁盘只读 | 回滚，告警，不阻塞对话 |
-
-| E6 | 路径含 `../` | 拒绝写入 |
-
-| E7 | 无实质内容（打招呼） | 跳过写入，不告警 |
-
-| E8 | README 达 40KB | 触发归档 |
-
-| E9 | 用户要求改分类 | 执行重组，更新地址 |
-
-| E10 | 分类名非法（空格等） | 拒绝，改用合法名 |
-
-| E11 | 分类层级超 3 层 | 扁平化 |
-
-| E12 | 近似重复分类 | 检索时发现则合并 |
-
-| E13 | 清空上下文后"继续上次" | 冷启动 + L1 命中恢复 |
-
-| E14 | README 清空但明细仍在 | ls 发现孤儿 → 标 broken → 重建 |
-
-| E15 | 用户"清空记忆库" | 列清单 → 二次确认 → 归档后删 → 重建 |
-
-| E16 | 首次使用无 README | 创建模板，正常对话 |
-
-
-
-异常回滚要点：
-
-
-
-\- 明细成功、索引失败：删除本次明细，索引未写无需撤回，标 broken 告警
-
-\- 归档中途崩溃：以归档文件条目为准对齐活跃区，按序号幂等去重重写指针
-
-\- 指针在、归档文件丢失：扫描 `memory/\*\*/\*.md` 反查重建，缺失部分标注"部分重建"，不伪造
-
-
-
-\---
-
-
-
-\## 11. 五条红线
-
-
-
-1\. \*\*纯本地\*\*：所有记忆只存工作区磁盘，不上云
-
-2\. \*\*索引轻量\*\*：README 分层，≤40KB；超限归档并在原位留指针
-
-3\. \*\*写入原子\*\*：明细→校验→索引→计数，任一步失败回滚，禁止孤儿
-
-4\. \*\*写入不阻塞\*\*：轮次结束后执行，<500ms，不延迟本轮回复
-
-5\. \*\*路径安全\*\*：路径不出 `memory/`，禁 `../`，分类名无空格
-
-
-
-红线以注释形式硬编码在 `lib/index.js` 与协议文件头部。
-
-
-
-\---
-
-
-
-\## 12. 安装与发布
-
-
-
-\*\*发布\*\*：在 GitHub / AtomGit 建独立仓库，推入上述文件，无需 `npm publish`。
-
-
-
-\*\*安装\*\*：
-
-
+| 序号 | 4 位零填充，全局递增（跨归档不复用） | 取 max+1，代码生成 |
+| 时间戳 | `YYYY-MM-DD HH:mm`，本地时区 | 代码生成，格式恒定 |
+| slug | `^[a-z0-9][a-z0-9-]{0,29}$` | 工具层拒绝，模型修正重试 |
+| 分类 | ≤16 字符/段，≤3 层，无空格与 `\/:*?"<>|` | 工具层拒绝 |
+| 摘要 | ≤100 字符（按字符计） | 超长拒绝并提示压缩重写，禁截断（E1） |
+| 地址 | `memory/<分类>/<文件>`，相对工作区根 | 由已校验字段拼装，不可逃逸 |
+| 标签 | ≤5 个，去 `#` 去空白 | 工具层规整 |
+| 状态 | `indexed/archived/broken/incomplete` | meta 注释记录，rebuild 依赖 |
+
+---
+
+## 7. 状态机
+
+`draft / indexed / archived / broken / incomplete`
+
+- `draft → indexed`：writeEntry 四步成功
+- `indexed → archived`：40KB 归档成功并留指针
+- `indexed → incomplete`：明细五区块缺项（手写文件），rebuild 标记，下轮补写
+- `broken → indexed`：rebuild 修复（索引删了→重建；明细删了→标 broken 提示）
+- `indexed → indexed`（重组）：挪分类后 rebuild 刷新地址
+
+与 v1 差异：状态由代码判定（meta 注释 + 文件存在性），不再依赖 AI 自查。
+
+---
+
+## 8. 边界与异常场景
+
+| 编号 | 场景 | 预期行为（v2 实现位置） |
+|------|------|--------------------------|
+| E1 | 摘要超 100 字 | 工具拒绝，提示压缩重写（store.validateSummary） |
+| E2 | 同分钟两次写入 | slug 加 `-2`…`-100`，超限放弃并告警 |
+| E3 | 明细被手动删除 | 检索 404 → rebuild 时缺失→标 broken 提示 |
+| E4 | 序号断档 | max+1，不报错 |
+| E5 | 磁盘只读 | writeEntry 抛错→队列告警，不阻塞对话 |
+| E6 | 路径含 `../` | validateCategory 拒绝（红线5，测试覆盖） |
+| E7 | 无实质内容 | 协议约定不调用工具 |
+| E8 | README 达 40KB | enforceArchive 字节数判定→自动归档（测试覆盖） |
+| E9 | 用户要求改分类 | 挪文件→memory_rebuild |
+| E10 | 分类名非法 | 工具层拒绝 |
+| E11 | 分类超 3 层 | 工具层拒绝 |
+| E12 | 近似重复分类 | 仍由 AI 判断（复用优先写进协议） |
+| E13 | 清空上下文后"继续上次" | pre-step 提醒 + AI 读索引 + L1 |
+| E14 | 索引被清/损坏 | memory_rebuild 从明细 meta 重建（测试覆盖） |
+| E15 | 用户"清空记忆库" | 协议 §4：列清单→确认→删→rebuild |
+| E16 | 首次使用无索引 | ensureWorkspace 落盘骨架，首写自动创建 |
+| E17 | turn/end 事件缺失 | 8s 兜底定时器落盘（index.js） |
+| E18 | 写入中途失败 | 回滚：撤索引、删明细、告警（测试覆盖） |
+
+---
+
+## 9. 五条红线 → 代码落点
+
+| 红线 | v1 状态 | v2 落点 |
+|------|---------|---------|
+| 1 纯本地不上云 | 协议约束 | 无网络代码，结构保证 |
+| 2 索引 ≤40KB | AI 自觉 | `store.enforceArchive`（字节判定，测试覆盖） |
+| 3 原子写入 | AI 自觉 | `store.writeEntry`（明细→校验→索引→计数→回滚，测试覆盖） |
+| 4 写入不阻塞 | AI 自觉（无法调度） | 工具排队 + `turn/end` 落盘 + 8s 兜底 |
+| 5 路径不出 memory/ | 协议约束 | `store.validateCategory` + 地址拼装自校验字段（测试覆盖） |
+
+---
+
+## 10. 安装与发布
 
 ```bash
-
-\# GitHub
-
-dsh plugin --profile desktop add github:<user>/dsh-memory-plugin
-
-
-
-\# AtomGit
-
-dsh plugin --profile desktop add atomgit:<user>/dsh-memory-plugin
-
-\# 或
-
-dsh plugin --profile desktop add https://atomgit.com/<user>/dsh-memory-plugin.git
-
+dsh plugin --profile desktop add github:ALGBQ/dsh-recall
+# 或 AtomGit / https 仓库地址；GUI：设置 → 插件 → 添加插件
 ```
 
+无需 `npm publish`，仓库即插件包。升级：重跑 add 命令或 GUI 更新后重启 dsh。
 
+---
 
-GUI：`设置 → 插件 → 添加插件 → 粘贴仓库地址`。
+## 11. 首次使用自检
 
+1. 日志出现 `[dsh-memory-plugin] tools registered` 与 `[dsh-memory-plugin] loaded`
+2. 有实质内容对话一轮 → `memory/<分类>/xxx.md` 与 `memory/README.md` 条目生成
+3. 明细五区块齐全、对话原文自动捕获
+4. 清空上下文 → "继续上次的" → AI 读 `memory/README.md` 并 L1 命中
+5. `npm test` 全绿（13 项）
 
+---
 
-插件安装后位于 `\~/.dsh/profiles/desktop/`（Windows：`%USERPROFILE%\\.dsh\\profiles\\desktop`）。
-
-
-
-\---
-
-
-
-\## 13. 首次使用自检
-
-
-
-1\. 安装插件，重启 dsh，日志出现 `\[dsh-memory-plugin] loaded`
-
-2\. 进行一次有实质内容的对话 → 检查工作区是否生成 `memory/<分类>/xxx.md` 与 README 条目
-
-3\. 检查明细五区块齐全
-
-4\. 清空上下文 → 说"继续上次的" → 验证冷启动读 README 并 L1 命中
-
-5\. 连续 10 轮对话，统计漏记率；漏记率 >10% 需评估升级为工具型插件（提供带锁的原子写入工具）
-
-
-
-\---
-
-
-
-\## 14. 效果数据
-
-
+## 12. 效果数据（v1 实测口径，v2 只降不升）
 
 | 规模 | 上下文累积方案 | 本方案 | 节省 |
-
 |------|----------------|--------|------|
-
-| 50 轮·峰值上下文 | 5.0 万 token | 0.85 万 token | 83% |
-
+| 50 轮·峰值上下文 | 5.0 万 token | 0.85 万 | 83% |
 | 50 轮·累计 token | 127.5 万 | 30.7 万 | 76% |
-
 | 200 轮·峰值上下文 | 20 万 | 1.45 万 | 93% |
-
 | 200 轮·累计 token | 2010 万 | 202 万 | 90% |
 
+v2 相对 v1 再省两块：① 每轮不再重述对话原文（v1 明细"对话原文"靠模型输出，
+长回复时输出 token 翻倍，v2 为零）；② 协议从 ~2K token/轮 瘦身到 ~0.8K/轮。
+短对话拐点仍在第 2 轮左右（协议+摘要成本固定）。
 
+---
 
-短对话拐点在第 2 轮（1 轮 +6%，2 轮 -23%，10 轮 -65%）。分层 README 使 40KB 阈值容量从约 160 条提升至约 570 条，同规模冷启动成本降约 60%。归档记录日常成本仅一个指针块（≈40 token），远古内容在用户要求修 BUG/追溯前零消耗。
-
-
-
-\---
-
-
-
-\## 15. 已知风险与限制
-
-
+## 13. 已知风险与限制
 
 | 编号 | 风险 | 等级 | 缓解 |
-
 |------|------|------|------|
+| R1 | AI 不调工具（漏记） | 低（原高） | 协议 + pre-step 提醒双保险；工具调用失败即时反馈模型 |
+| R2 | 多会话并发写 | 低 | 单会话队列串行；跨会话极端并发仍可能序号冲突（重读 max+1 兜底） |
+| R3 | 文件系统无事务 | 低（原高） | 代码管线 + 快照回滚 + 测试覆盖；最坏标 broken 不静默丢数据 |
+| R4 | L2"用完即弃" | 中 | 仍靠提示词约束（协议 §3） |
+| R5 | 40KB 判定 | 已消除 | 字节数由代码判定 |
+| R6 | 用户手改索引 | 低 | `---` 分隔线视为噪音；外来行原样保留；rebuild 可随时重建 |
+| R7 | 满载冷启动成本 | 中 | 40KB ≈ 数百条；如感知过大可在 store.REDLINE_MAX_INDEX_BYTES 降阈值 |
+| R8 | dsh 宿主 API 变更 | 中 | 第 5 节契约表为对账基准；tools 缺失仅降级告警，协议注入不受影响 |
+| R9 | transcript 捕获失败（事件流格式变更） | 中 | 明细写"（本轮对话原文未能捕获）"，其余区块不受影响 |
 
-| R1 | 依赖 AI 自觉执行协议 | 高 | 协议置顶、编号命令式；观测漏记率，超 10% 升级工具型插件 |
+---
 
-| R2 | 多会话并发写入无锁 | 中 | 假设单人单机；写入前重读最大序号，冲突顺延 |
-
-| R3 | 文件系统无事务 | 高 | 复制→校验→移除→指针→计数 + 幂等去重 + 失败保留原状；最坏标 broken 不静默丢数据 |
-
-| R4 | L2"用完即弃"靠提示词约束 | 中 | L2 回答后显式声明不保留 |
-
-| R5 | README 40KB 判定依赖文件工具 | 中 | 优先字节数，不可用则行数估算并注明 |
-
-| R6 | 用户手工编辑 README | 中 | 按 `## \[` 前缀容错解析，无法解析的块原样保留告警 |
-
-| R7 | 570 条满载冷启动 ≈2.7 万 token | 中 | 接近 400 条时评估将阈值降至 24KB |
-
-
-
-\---
-
-
-
-\*\*文档结束。\*\* 交接对象按第 2\~6 节落地文件、第 12 节发布即可复现；第 15 节为后续演进依据。
-
+**文档结束。** 引擎改动先跑 `npm test`；宿主接口对账见第 5 节。
