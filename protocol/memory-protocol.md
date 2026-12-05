@@ -14,10 +14,11 @@
 3. 新话题 → 仅凭概览，不开明细；直接提问 → 正常答，需要历史再检索
 
 ## 2 写入（memory_write）
-- 每轮有实质内容结束 → 调用一次：category（分类，复用已有优先）、slug（英文短标识）、summary（≤100字，超长会被拒，压缩重写禁截断）、可选 tags/code_changes/decisions/todos
+- 每轮有实质内容结束 → 调用一次：category（分类，复用已有优先）、slug（英文短标识）、summary（≤100字，超长会被拒，压缩重写禁截断）、可选 tags/code_changes/decisions/todos/transcript_level（full/brief/none，默认 full）
 - 无实质内容（纯问候/单字确认/重复上轮）→ 不调用
 - 用户说"记住/记录/存档" → 强制调用
 - 对话原文由插件自动捕获，禁止在参数里复述
+- transcript_level 控制明细中对话原文保留：full=完整（≤20K）、brief=摘要（前2K）、none=不记录
 
 ## 3 检索分级
 ### L1（默认，只查活跃区）
