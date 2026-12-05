@@ -237,13 +237,13 @@ node --test tests/store.test.js   # 13 项
 
 | 优先级 | 改动 | 预估节省 | 风险 |
 |--------|------|----------|------|
-| P0 | **新增 `transcriptLevel`（full/brief/none）控制对话原文保留程度**。TRANSCRIPT_MAX_CHARS 从 200K 降至 20K，`full` 模式保留 ≤20K，`brief` 保留前 2K 并标注，`none` 完全不记录原文。每条明细平均可省 10K-150K 字符。 | 每条明细省 10K-150K 字符；每会话节省显著 token | 需更新冷启动提醒与协议文档，用户需知晓 Level 选择影响 |
-| P1 | 压缩注入协议 `memory-protocol.md` 至 ≤300 字 | 每会话省 ~1.6K token | 用户需看 docs 了解详细协议 |
-| P2 | 冷启动提醒精简（lib/index.js COLD_START_HINT） | 每会话省 ~60 字 | 无 |
+| ~~P0~~ ✅ | **已实施**：新增 `transcriptLevel`（full/brief/none）控制对话原文保留程度。TRANSCRIPT_MAX_CHARS 从 200K 降至 20K，`full` 保留 ≤20K，`brief` 保留前 2K 并标注，`none` 完全不记录原文。见提交 `129bcf3`。 | 每条明细省 10K-150K 字符 | 已在协议与工具 schema 中说明 |
+| ~~P1~~ ✅ | **已实施**：压缩注入协议 `memory-protocol.md`，由 436 中文字符/1042 字符压至 202 中文字符/471 字符（-54%），30 条强制规则全部保留。见提交 `db3830b`。 | 每会话省约 0.9K token | 同义合并，语义未变 |
+| P2 | 冷启动提醒精简（lib/index.js `COLD_START_HINT`） | 每会话省 ~60 字 | 无 |
 | P3 | 索引紧凑模式（近期条目只保留 5 字段） | 每条省 ~60 字 | 检索信息略减 |
 | P4 | 归档阈值降至 20KB | 活跃区更小，L1 检索更快 | 归档更频繁 |
 
-**最推荐先做 P0**，收益最大且改动局限——在 `memory_write` 时通过 `transcript_level` 参数控制对话原文保留级别。
+P0 与 P1 已完成，P2 为下一个低风险高性价比项。
 
 ---
 
